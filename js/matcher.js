@@ -204,6 +204,5 @@ export function reconcile(rawOrders, rawStatements, options  = {}){
             deltacents,
             reconciled: deltacents === 0,
         },
-    };
-    
+    };  
 }
