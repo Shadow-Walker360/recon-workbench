@@ -4,18 +4,25 @@ const FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
 const EAT_TZ_RE = /(z|[+-]\d{2}:?\d{2})$/i;
 
 export function parseKesToCents(raw) {
-  if (Number.isSafeInteger(raw) && raw >= 0) return raw;
+  // Numeric inputs are already integer cents. Text inputs are KES decimal amounts.
+  if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw) || raw < 0) {
+      throw new RangeError('Numeric amount must be a non-negative integer in cents');
+    }
+    return raw;
+  }
+
   const cleaned = String(raw ?? '')
     .replace(/\bKSH\b|\bKES\b/gi, '')
     .replace(/,/g, '')
     .trim();
 
-  if (!/^\d+(\.\d{1,2})?$/.test(cleaned)) {
+  if (!/^\d+(?:\.\d{1,2})?$/.test(cleaned)) {
     throw new RangeError(`Invalid KES amount: ${raw}`);
   }
 
-  const [whole, frac = ''] = cleaned.split('.');
-  const cents = Number(whole) * 100 + Number(frac.padEnd(2, '0'));
+  const [whole, fraction = ''] = cleaned.split('.');
+  const cents = Number(whole) * 100 + Number(fraction.padEnd(2, '0'));
   if (!Number.isSafeInteger(cents)) {
     throw new RangeError(`Amount exceeds safe integer range: ${raw}`);
   }
@@ -29,33 +36,31 @@ export function normalizeEatTimestamp(raw) {
   if (!value) throw new RangeError('Missing timestamp');
 
   const compact = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/.exec(value);
+  let iso;
   if (compact) {
-    const [, y, mo, d, h, mi, sec] = compact;
-    const iso = `${y}-${mo}-${d}T${h}:${mi}:${sec}+03:00`;
-    const ms = Date.parse(iso);
-    if (!Number.isNaN(ms)) {
-      const check = new Date(ms + 3 * 3600_000);
-      if (
-        check.getUTCFullYear() === Number(y) &&
-        check.getUTCMonth() + 1 === Number(mo) &&
-        check.getUTCDate() === Number(d) &&
-        check.getUTCHours() === Number(h) &&
-        check.getUTCMinutes() === Number(mi) &&
-        check.getUTCSeconds() === Number(sec)
-      ) {
-        return iso;
-      }
-    }
-    throw new RangeError(`invalid timestamp: ${raw}`);
+    const [, year, month, day, hour, minute, second] = compact;
+    iso = `${year}-${month}-${day}T${hour}:${minute}:${second}+03:00`;
+  } else {
+    iso = value.replace(' ', 'T');
+    if (!EAT_TZ_RE.test(iso)) iso += '+03:00';
   }
 
-  let iso = value.replace(' ', 'T');
-  if (!EAT_TZ_RE.test(iso)) iso += '+03:00';
-
-  if (Number.isNaN(Date.parse(iso))) {
-    throw new RangeError(`invalid timestamp: ${raw}`);
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) throw new RangeError(`Invalid timestamp: ${raw}`);
+  const date = new Date(ms);
+  if (compact) {
+    const [, y, mo, d, h, mi, s] = compact;
+    const eat = new Date(ms + 3 * 60 * 60 * 1000);
+    if (
+      eat.getUTCFullYear() !== Number(y) ||
+      eat.getUTCMonth() + 1 !== Number(mo) ||
+      eat.getUTCDate() !== Number(d) ||
+      eat.getUTCHours() !== Number(h) ||
+      eat.getUTCMinutes() !== Number(mi) ||
+      eat.getUTCSeconds() !== Number(s)
+    ) throw new RangeError(`Invalid timestamp: ${raw}`);
   }
-  return iso;
+  return date.toISOString().replace('Z', '+00:00');
 }
 
 export function maskMsisdn(raw) {
@@ -76,68 +81,81 @@ function getEatDateParts(iso) {
     month: '2-digit',
     day: '2-digit',
   }).formatToParts(new Date(iso));
-
-  const map = Object.fromEntries(parts.map((p) => [p.type, Number(p.value)]));
-  return { year: map.year, month: map.month, day: map.day };
+  const values = Object.fromEntries(parts.map((part) => [part.type, Number(part.value)]));
+  return { year: values.year, month: values.month, day: values.day };
 }
 
 function hasReceiptDateDrift(dateParts, iso) {
   if (!dateParts) return false;
   const eat = getEatDateParts(iso);
-  return (
-    dateParts.year !== eat.year ||
-    dateParts.month !== eat.month ||
-    dateParts.day !== eat.day
-  );
+  return dateParts.year !== eat.year || dateParts.month !== eat.month || dateParts.day !== eat.day;
 }
 
 export function normalizeStatementRecord(raw, source) {
-  const receiptField =
-    source === 'STK'
+  try {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { ok: false, code: 'INVALID_ROW', source };
+    }
+    if (!['STK', 'C2B', 'STATEMENT'].includes(source)) {
+      return { ok: false, code: 'UNSUPPORTED_SOURCE', source };
+    }
+
+    const receiptField = source === 'STK'
       ? raw.MpesaReceiptNumber
       : source === 'C2B'
         ? (raw.TransID ?? raw.TransId)
         : (raw['Receipt No.'] ?? raw['receipt No.'] ?? raw.receiptNo);
+    const parsedReceipt = extractReceiptId(receiptField);
+    if (!parsedReceipt.ok) return { ok: false, code: parsedReceipt.code, source };
 
-  const parsedReceipt = extractReceiptId(receiptField);
-  if (!parsedReceipt.ok) {
-    return { ok: false, code: parsedReceipt.code, source };
-  }
-
-  const amountField =
-    source === 'STK'
+    const amountField = source === 'STK'
       ? raw.Amount
       : source === 'C2B'
         ? raw.TransAmount
         : (raw['Paid In'] ?? raw.grossCents);
-
-  const tsField =
-    source === 'STK'
+    const tsField = source === 'STK'
       ? raw.TransactionDate
       : source === 'C2B'
         ? raw.TransTime
         : (raw['Completion Time'] ?? raw.timestamp);
 
-  const timestamp = normalizeEatTimestamp(tsField);
-  const channel = String(raw.channel ?? (source === 'C2B' ? 'PAYBILL' : 'TILL'))
-    .trim()
-    .toUpperCase();
+    const timestamp = normalizeEatTimestamp(tsField);
+    const channel = String(raw.channel ?? (source === 'C2B' ? 'PAYBILL' : 'TILL'))
+      .trim().toUpperCase();
+    if (!['PAYBILL', 'TILL'].includes(channel)) {
+      return { ok: false, code: 'INVALID_CHANNEL', source };
+    }
 
-  const reversalParsed = raw.reversalOf ? extractReceiptId(raw.reversalOf) : null;
+    let reversalOf = null;
+    if (raw.reversalOf) {
+      const reversalParsed = extractReceiptId(raw.reversalOf);
+      if (!reversalParsed.ok) return { ok: false, code: 'INVALID_REVERSAL_REFERENCE', source };
+      reversalOf = reversalParsed.receiptNo;
+    }
 
-  return {
-    ok: true,
-    record: {
+    const grossCents = parseKesToCents(amountField);
+    const feeCents = raw.feeCents == null ? undefined : parseKesToCents(raw.feeCents);
+    return {
+      ok: true,
+      record: {
+        source,
+        channel,
+        receiptNo: parsedReceipt.receiptNo,
+        accountRef: sanitizeCell(raw.BillRefNumber ?? raw.accountRef ?? ''),
+        grossCents,
+        ...(feeCents === undefined ? {} : { feeCents }),
+        reversalOf,
+        timestamp,
+        payerMasked: maskMsisdn(raw.MSISDN ?? raw.phone),
+        hasReceiptDateDrift: hasReceiptDateDrift(parsedReceipt.dateParts, timestamp),
+      },
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      code: error instanceof RangeError ? 'INVALID_STATEMENT_FIELD' : 'NORMALIZATION_FAILED',
       source,
-      channel,
-      receiptNo: parsedReceipt.receiptNo,
-      accountRef: sanitizeCell(raw.BillRefNumber ?? raw.accountRef ?? ''),
-      grossCents: parseKesToCents(amountField),
-      feeCents: raw.feeCents == null ? undefined : parseKesToCents(raw.feeCents),
-      reversalOf: reversalParsed?.ok ? reversalParsed.receiptNo : null,
-      timestamp,
-      payerMasked: maskMsisdn(raw.MSISDN ?? raw.phone),
-      hasReceiptDateDrift: hasReceiptDateDrift(parsedReceipt.dateParts, timestamp),
-    },
-  };
+      message: error.message,
+    };
+  }
 }
